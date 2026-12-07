@@ -1,4 +1,3 @@
-
 import pygame
 from pathlib import Path
 
@@ -40,7 +39,8 @@ class Animation:
 
         files = sorted(
             self.folder.glob("*.png"),
-            key=lambda f: int(f.stem) if f.stem.isdigit() else f.stem
+            # Les nombres sont triés avant les noms, sans mélanger int et str
+            key=lambda f: (0, int(f.stem), "") if f.stem.isdigit() else (1, 0, f.stem)
         )
 
         if not files:
@@ -64,7 +64,10 @@ class Animation:
     # Actualisation
     def update(self, dt):
 
-        if self.finished or len(self.frames) <= 1:
+        # Une animation en boucle d'une seule image n'a rien à faire,
+        # mais une animation NON bouclée (ex : "land") doit quand même
+        # se terminer, sinon le personnage reste bloqué.
+        if self.finished or (len(self.frames) <= 1 and self.loop):
             return
 
         self.timer += dt * 1000

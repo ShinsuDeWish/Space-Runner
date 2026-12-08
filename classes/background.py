@@ -130,7 +130,7 @@ class Background:
             pygame.draw.circle(screen, (b, b, min(b + 20, 255)), (x, y), size)
 
         # Soleil
-        screen.blit(self.sun, (690 - 130, 135 - 130))
+        screen.blit(self.sun, (775 - 130, 200 - 130))
 
         # Montagnes
         for surf, off in zip(self.layers, self.offsets):

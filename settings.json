@@ -1,0 +1,6 @@
+{
+    "screen_shake": true,
+    "particles": true,
+    "show_fps": true,
+    "fullscreen": true
+}

@@ -1,201 +1,385 @@
 """
-Lanceur du jeu : vérifie les mises à jour sur GitHub, les installe,
-puis lance main.py.  Double-clique sur ce fichier (ou sur le .bat).
+Launcher de Mars Runner (pygame, même style que les menus du jeu).
+
+- Plein écran par défaut (F11 ou l'icône en haut à droite pour le quitter).
+- Vérifie et installe les mises à jour GitHub au démarrage.
+- JOUER lance le jeu DANS LA MÊME FENÊTRE (aucun nouveau processus Python).
+- ÉCHAP dans le jeu ramène ici.
 """
 
-import importlib.util
-import queue
-import subprocess
+import importlib
+import math
 import sys
 import threading
-import tkinter as tk
-from tkinter import ttk
+import traceback
+
+try:
+    import pygame
+except ImportError:
+    import subprocess
+    subprocess.run([sys.executable, "-m", "pip", "install", "pygame"])
+    import pygame
 
 import updater
-
-BG = "#1b0f24"
-PANEL = "#2a1738"
-ACCENT = "#e8743b"
-TEXT = "#ffe9d2"
-MUTED = "#c9a58f"
+from classes import ui
+from classes.background import Background
+from classes.ground import Ground
+from classes.settings import Settings
+from classes.ui import Fonts, Menu
 
 
 class Launcher:
 
     def __init__(self):
 
-        self.root = tk.Tk()
-        self.root.title("Mars Runner - Lanceur")
-        self.root.geometry("480x300")
-        self.root.resizable(False, False)
-        self.root.configure(bg=BG)
+        pygame.init()
 
-        self.messages = queue.Queue()
+        self.settings = Settings()
 
-        tk.Label(
-            self.root, text="MARS RUNNER", bg=BG, fg=ACCENT,
-            font=("Helvetica", 28, "bold")
-        ).pack(pady=(28, 4))
+        self.width = 900
+        self.height = 500
 
-        tk.Label(
-            self.root, text="Endless runner sur Mars", bg=BG, fg=MUTED,
-            font=("Helvetica", 11)
-        ).pack()
-
-        self.status = tk.Label(
-            self.root, text="", bg=BG, fg=TEXT,
-            font=("Helvetica", 11), wraplength=420, height=3
-        )
-        self.status.pack(pady=(18, 6))
-
-        self.progress = ttk.Progressbar(
-            self.root, mode="indeterminate", length=380
-        )
-        self.progress.pack()
-
-        buttons = tk.Frame(self.root, bg=BG)
-        buttons.pack(pady=22)
-
-        self.play_button = tk.Button(
-            buttons, text="JOUER", command=self.play,
-            bg=ACCENT, fg="white", activebackground="#ff8a4d",
-            font=("Helvetica", 14, "bold"), relief="flat",
-            width=12, pady=6, cursor="hand2"
-        )
-        self.play_button.grid(row=0, column=0, padx=8)
-
-        self.update_button = tk.Button(
-            buttons, text="Mises à jour", command=self.start_update,
-            bg=PANEL, fg=TEXT, activebackground="#3a2250",
-            font=("Helvetica", 11), relief="flat",
-            width=14, pady=9, cursor="hand2"
-        )
-        self.update_button.grid(row=0, column=1, padx=8)
-
-        self.root.after(100, self.poll)
-        self.root.after(300, self.start_update)
-
-    # --- Communication thread -> interface -------------------------------
-
-    def say(self, text):
-        self.messages.put(("status", text))
-
-    def poll(self):
+        # SCALED : la fenêtre s'adapte à l'écran en gardant les proportions
+        flags = getattr(pygame, "SCALED", 0)
+        if self.settings["fullscreen"]:
+            flags |= pygame.FULLSCREEN
 
         try:
-            while True:
-                kind, value = self.messages.get_nowait()
+            self.screen = pygame.display.set_mode((self.width, self.height), flags)
+        except pygame.error:
+            self.screen = pygame.display.set_mode((self.width, self.height))
 
-                if kind == "status":
-                    self.status.config(text=value)
+        pygame.display.set_caption("Mars Runner - Launcher")
 
-                elif kind == "busy":
-                    self.set_busy(value)
+        self.clock = pygame.time.Clock()
+        self.fonts = Fonts()
+        self.logo = ui.make_logo(self.fonts)
+        self.vignette = ui.make_vignette(self.width, self.height)
 
-                elif kind == "hide":
-                    self.root.withdraw()
+        self.dim = pygame.Surface((self.width, self.height))
+        self.dim.fill((12, 5, 22))
+        self.strip = pygame.Surface((self.width, 80), pygame.SRCALPHA)
+        self.strip.fill((10, 4, 18, 150))
 
-                elif kind == "show":
-                    self.root.deiconify()
-                    self.root.lift()
+        self.ground = Ground(self.width, self.height)
+        self.background = Background(self.width, self.height, self.ground.y)
 
-        except queue.Empty:
-            pass
+        self.running = True
+        self.time = 0
 
-        self.root.after(100, self.poll)
+        # Fondu d'entrée
+        self.fade = 1.0
+        self.fade_dir = -1
+        self.fade_callback = None
 
-    def set_busy(self, busy):
+        # État de la mise à jour : ("busy" | "ok" | "info" | "error", ligne 1, ligne 2)
+        self.busy = False
+        self.status = ("busy", "Démarrage…", "")
 
-        state = "disabled" if busy else "normal"
-        self.play_button.config(state=state)
-        self.update_button.config(state=state)
+        cx = self.width // 2
 
-        if busy:
-            self.progress.start(12)
-        else:
-            self.progress.stop()
+        self.menu = Menu([
+            ("JOUER", self.play, self.can_play),
+            ("MISES À JOUR", self.start_update, lambda: not self.busy),
+            ("QUITTER", self.quit),
+        ], cx, 258, 330)
 
-    def run_in_thread(self, target):
-        self.messages.put(("busy", True))
-        threading.Thread(target=target, daemon=True).start()
+        self.fs_rect = pygame.Rect(self.width - 58, 14, 44, 44)
 
-    # --- Mise à jour ----------------------------------------------------
+        self.start_update()
+
+    # --- Mise à jour (dans un thread, sans bloquer l'affichage) ------------
+
+    def game_present(self):
+        game_dir = updater.GAME_DIR
+        return (game_dir / "main.py").exists() and (game_dir / "classes" / "game.py").exists()
+
+    def can_play(self):
+        return not self.busy and self.game_present()
+
+    def version_text(self):
+        sha = updater.get_local_sha()
+        return f"Version installée : {sha[:7]}" if sha else "Version : non enregistrée"
+
+    def set_status(self, kind, line1, line2=None):
+        if line2 is None:
+            line2 = self.version_text()
+        self.status = (kind, line1, line2)
 
     def start_update(self):
-        self.run_in_thread(self.update_worker)
+        if self.busy:
+            return
 
-    def update_worker(self):
+        self.busy = True
+        self.set_status("busy", "Recherche de mises à jour…")
+        threading.Thread(target=self._update_worker, daemon=True).start()
+
+    def _update_worker(self):
+
+        def log(message):
+            if message.startswith(("Le jeu est à jour", "Mise à jour installée")):
+                kind = "ok"
+            elif message.startswith("Dossier git"):
+                kind = "info"
+            else:
+                kind = "busy"
+            self.set_status(kind, message)
 
         try:
-            config = updater.load_config()
-            updater.check_and_update(config, log=self.say)
+            updater.check_and_update(updater.load_config(), log=log)
 
         except updater.UpdateError as e:
-            self.say(f"{e}\nTu peux quand même lancer le jeu.")
+            hint = "Tu peux quand même jouer." if self.game_present() else ""
+            self.set_status("error", str(e), hint)
 
         except Exception as e:
-            self.say(f"Erreur inattendue : {e}")
+            self.set_status("error", "Erreur inattendue pendant la mise à jour", str(e))
 
         finally:
-            self.messages.put(("busy", False))
+            self.busy = False
 
-    # --- Lancement ------------------------------------------------------
+    # --- Actions ---------------------------------------------------------
+
+    def transition(self, callback):
+        if self.fade_dir == 0:
+            self.fade_callback = callback
+            self.fade_dir = 1
 
     def play(self):
-        self.run_in_thread(self.play_worker)
+        self.transition(self._launch_game)
 
-    def play_worker(self):
+    def quit(self):
+        self.transition(self._stop)
+
+    def _stop(self):
+        self.running = False
+
+    def toggle_fullscreen(self):
+        self.settings.toggle("fullscreen")
 
         try:
-            main_file = updater.GAME_DIR / "main.py"
+            pygame.display.toggle_fullscreen()
+        except pygame.error:
+            pass
 
-            if not main_file.exists():
-                self.say("main.py est introuvable : lance d'abord une mise à jour.")
-                return
+    def _launch_game(self):
+        """Lance le jeu dans la fenêtre actuelle, puis revient ici."""
 
-            # Installe pygame si besoin
-            if importlib.util.find_spec("pygame") is None:
+        reason = "launcher"
 
-                self.say("Installation de pygame (première fois seulement)…")
+        try:
+            # On recharge les modules du jeu : une mise à jour a pu les modifier.
+            for name in [n for n in sys.modules
+                         if n == "classes" or n.startswith("classes.")]:
+                del sys.modules[name]
 
-                result = subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "pygame"],
-                    capture_output=True
-                )
+            importlib.invalidate_caches()
 
-                if result.returncode != 0:
-                    self.say("Impossible d'installer pygame.\nEssaie : pip install pygame")
-                    return
+            from classes.game import Game
 
-            self.say("Lancement du jeu…")
+            game = Game(screen=self.screen, fade_in=True)
+            reason = game.run()
 
-            process = subprocess.Popen(
-                [sys.executable, str(main_file)],
-                cwd=str(updater.GAME_DIR)
-            )
+        except Exception:
+            details = traceback.format_exc()
 
-            # Le lanceur se cache pendant la partie…
-            self.messages.put(("hide", None))
-            process.wait()
+            try:
+                (updater.GAME_DIR / "error.log").write_text(details, encoding="utf-8")
+            except OSError:
+                pass
 
-            # …et revient quand le jeu se ferme (ÉCHAP / bouton Launcher)
-            self.messages.put(("show", None))
+            last_line = details.strip().splitlines()[-1]
+            self.set_status("error", "Le jeu a rencontré une erreur",
+                            f"{last_line[:70]}  (détails : error.log)")
 
-            if process.returncode not in (0, None):
-                self.say("Le jeu s'est fermé avec une erreur.")
+        # De retour dans le launcher
+        pygame.display.set_caption("Mars Runner - Launcher")
+        pygame.mouse.set_visible(True)
+        pygame.event.clear()
+        self.settings.load()
+        self.menu.reset()
+
+        if reason == "quit":
+            self.running = False
+        elif self.status[0] != "error":
+            self.start_update()
+
+    # --- Événements / mise à jour ---------------------------------------------
+
+    def handle_events(self):
+
+        for event in pygame.event.get():
+
+            if event.type == pygame.QUIT:
+                self.running = False
+                continue
+
+            if self.fade_dir == 1:
+                continue
+
+            if event.type == pygame.KEYDOWN:
+
+                if event.key == pygame.K_F11:
+                    self.toggle_fullscreen()
+                    continue
+
+                if event.key == pygame.K_ESCAPE:
+                    self.quit()
+                    continue
+
+            if (event.type == pygame.MOUSEBUTTONDOWN and event.button == 1
+                    and self.fs_rect.collidepoint(event.pos)):
+                self.toggle_fullscreen()
+                continue
+
+            self.menu.handle_event(event)
+
+    def update(self, dt):
+
+        self.time += dt
+
+        if self.fade_dir == 1:
+            self.fade += dt / 0.22
+
+            if self.fade >= 1:
+                self.fade = 1
+                self.fade_dir = -1
+
+                if self.fade_callback:
+                    callback, self.fade_callback = self.fade_callback, None
+                    callback()
+
+        elif self.fade_dir == -1:
+            self.fade -= dt / 0.22
+
+            if self.fade <= 0:
+                self.fade = 0
+                self.fade_dir = 0
+
+        self.menu.update(dt)
+        self.background.update(120, dt)
+        self.ground.update(120, dt)
+
+    # --- Affichage ----------------------------------------------------------------
+
+    def draw_status_card(self, surface):
+
+        kind, line1, line2 = self.status
+        f = self.fonts
+
+        card = pygame.Rect(0, 0, 560, 74)
+        card.midtop = (self.width // 2, 168)
+
+        ui.draw_panel(surface, card, radius=14, alpha=205)
+
+        # Icône d'état
+        icon = (card.x + 38, card.centery - 4)
+
+        if kind == "busy":
+            rect = pygame.Rect(0, 0, 26, 26)
+            rect.center = icon
+            start = self.time * 5
+            pygame.draw.arc(surface, ui.ORANGE, rect, start, start + 4.4, 4)
+
+        else:
+            color = {"ok": (90, 220, 120), "info": ui.GOLD, "error": (240, 90, 80)}[kind]
+            pygame.draw.circle(surface, color, icon, 14)
+
+            if kind == "ok":
+                pygame.draw.lines(surface, (20, 40, 25), False,
+                                  [(icon[0] - 6, icon[1]), (icon[0] - 2, icon[1] + 5),
+                                   (icon[0] + 6, icon[1] - 5)], 3)
             else:
-                self.say("Bon retour ! Recherche de mises à jour…")
-                self.update_worker()
+                pygame.draw.line(surface, (40, 20, 20),
+                                 (icon[0], icon[1] - 7), (icon[0], icon[1] + 1), 3)
+                pygame.draw.circle(surface, (40, 20, 20), (icon[0], icon[1] + 6), 2)
 
-        except Exception as e:
-            self.messages.put(("show", None))
-            self.say(f"Impossible de lancer le jeu : {e}")
+        ui.draw_text(surface, line1, f.body, ui.TEXT,
+                     (card.x + 70, card.y + 12), "topleft", outline=None)
+        ui.draw_text(surface, line2, f.small, ui.MUTED,
+                     (card.x + 70, card.y + 38), "topleft", outline=None)
 
-        finally:
-            self.messages.put(("busy", False))
+        # Barre de progression animée
+        if kind == "busy":
+            track = pygame.Rect(card.x + 20, card.bottom - 13, card.w - 40, 5)
+            pygame.draw.rect(surface, (22, 10, 32), track, border_radius=3)
+
+            seg = 130
+            x = track.x - seg + (self.time * 300) % (track.w + seg)
+            part = track.clip(pygame.Rect(int(x), track.y, seg, track.h))
+
+            if part.w > 0:
+                pygame.draw.rect(surface, ui.ORANGE, part, border_radius=3)
+
+    def draw_fullscreen_icon(self, surface):
+
+        r = self.fs_rect
+        hover = r.collidepoint(pygame.mouse.get_pos())
+
+        ui.draw_panel(surface, r, radius=12, alpha=225 if hover else 175)
+
+        color = (255, 236, 190) if hover else (222, 190, 170)
+        cx, cy = r.center
+        fullscreen = self.settings["fullscreen"]
+
+        for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+            if fullscreen:
+                # Réduire : coins tournés vers l'intérieur
+                corner = (cx + sx * 4, cy + sy * 4)
+                a = (corner[0] + sx * 7, corner[1])
+                b = (corner[0], corner[1] + sy * 7)
+            else:
+                # Agrandir : coins aux extrémités
+                corner = (cx + sx * 10, cy + sy * 10)
+                a = (corner[0] - sx * 7, corner[1])
+                b = (corner[0], corner[1] - sy * 7)
+
+            pygame.draw.lines(surface, color, False, [a, corner, b], 3)
+
+    def draw(self):
+
+        s = self.screen
+        f = self.fonts
+        cx = self.width // 2
+        bob = math.sin(self.time * 2) * 5
+
+        self.background.draw(s)
+        self.ground.draw(s)
+
+        self.dim.set_alpha(55)
+        s.blit(self.dim, (0, 0))
+        s.blit(self.strip, (0, self.ground.y))
+
+        ui.draw_spaced(s, "LANCEUR", f.small, (255, 215, 170),
+                       (cx, 40 + bob / 2), spacing=8)
+        s.blit(self.logo, self.logo.get_rect(center=(cx, 98 + bob)))
+
+        self.draw_status_card(s)
+        self.menu.draw(s, f, self.time)
+        self.draw_fullscreen_icon(s)
+
+        ui.draw_text(s, "ENTRÉE : VALIDER   •   F11 : PLEIN ÉCRAN   •   ÉCHAP : QUITTER",
+                     f.small, (235, 205, 185), (cx, 474), outline=(20, 8, 20))
+
+        s.blit(self.vignette, (0, 0))
+
+        if self.fade > 0:
+            self.dim.set_alpha(int(255 * self.fade))
+            s.blit(self.dim, (0, 0))
+
+        pygame.display.flip()
 
     def run(self):
-        self.root.mainloop()
+
+        while self.running:
+
+            dt = min(self.clock.tick(60) / 1000, 0.05)
+
+            self.handle_events()
+            self.update(dt)
+            self.draw()
+
+        pygame.quit()
 
 
 if __name__ == "__main__":

@@ -9,23 +9,59 @@ Launcher de Mars Runner (pygame, même style que les menus du jeu).
 
 import importlib
 import math
+import os
 import sys
 import threading
 import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def report_crash(context="Le launcher a rencontré une erreur"):
+    """Écrit error.log et affiche l'erreur (pythonw n'a pas de console)."""
+
+    details = traceback.format_exc()
+
+    try:
+        (HERE / "error.log").write_text(details, encoding="utf-8")
+    except OSError:
+        pass
+
+    lines = details.strip().splitlines()
+    message = (
+        f"{context} :\n\n{lines[-1] if lines else 'Erreur inconnue'}"
+        "\n\nDétails complets dans error.log"
+    )
+
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, message, "Mars Runner", 0x10)
+        except Exception:
+            pass
+    else:
+        print(message)
+
 
 try:
-    import pygame
-except ImportError:
-    import subprocess
-    subprocess.run([sys.executable, "-m", "pip", "install", "pygame"])
-    import pygame
+    try:
+        import pygame
+    except ImportError:
+        import subprocess
+        subprocess.run([sys.executable, "-m", "pip", "install", "pygame"])
+        import pygame
 
-import updater
-from classes import ui
-from classes.background import Background
-from classes.ground import Ground
-from classes.settings import Settings
-from classes.ui import Fonts, Menu
+    import updater
+    from classes import ui
+    from classes.background import Background
+    from classes.ground import Ground
+    from classes.settings import Settings
+    from classes.ui import Fonts, Menu
+
+except Exception:
+    report_crash("Impossible de démarrer (fichiers ou pygame manquants ?)")
+    sys.exit(1)
 
 
 class Launcher:
@@ -46,7 +82,7 @@ class Launcher:
 
         try:
             self.screen = pygame.display.set_mode((self.width, self.height), flags)
-        except pygame.error:
+        except Exception:
             self.screen = pygame.display.set_mode((self.width, self.height))
 
         pygame.display.set_caption("Mars Runner - Launcher")
@@ -382,5 +418,20 @@ class Launcher:
         pygame.quit()
 
 
+def main():
+    try:
+        Launcher().run()
+
+    except Exception:
+        report_crash()
+
+        try:
+            pygame.quit()
+        except Exception:
+            pass
+
+        sys.exit(1)
+
+
 if __name__ == "__main__":
-    Launcher().run()
+    main()
